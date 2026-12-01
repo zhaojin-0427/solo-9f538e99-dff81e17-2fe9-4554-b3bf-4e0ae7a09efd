@@ -1,0 +1,20 @@
+services:
+  exam-grading:
+    build: .
+    image: exam-grading:latest
+    container_name: exam-grading
+    ports:
+      - "8000:8000"
+    environment:
+      EXAM_DB_PATH: /data/exam.db
+    volumes:
+      - exam-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  exam-data:
