@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from typing import Dict, List
 
 from . import db
-from .schemas import ScoreItem, StudentResult
+from .schemas import ScoreItem, StudentResult, VerificationCandidate, VerificationOut
 
 
 def utc_now_iso() -> str:
@@ -44,16 +44,22 @@ def submit_score(conn: sqlite3.Connection, page_no: str, score: float) -> None:
     exists = conn.execute("SELECT 1 FROM scores WHERE page_no = ?", (page_no,)).fetchone()
     if exists is not None:
         raise DomainError(409, f"页号 {page_no} 已交过分，每页只记一次分")
+    # 新交分在同一写事务内取全局单调序号：即使与对调同秒，重启后仍能唯一确定
+    # 入账位置与当时归属（旧分无此列，entry_seq 为 NULL，走秒级歧义枚举）。
+    entry_seq = db.next_event_seq(conn)
     conn.execute(
-        "INSERT INTO scores (page_no, score, submitted_at) VALUES (?, ?, ?)",
-        (page_no, float(score), utc_now_iso()),
+        "INSERT INTO scores (page_no, score, submitted_at, entry_seq) VALUES (?, ?, ?, ?)",
+        (page_no, float(score), utc_now_iso(), entry_seq),
     )
 
 
 def swap_pages(
     conn: sqlite3.Connection, page_a: str, page_b: str, student_a: str, student_b: str
-) -> str:
-    """对调同题两页归属。任一核对条件不满足则抛 DomainError，整笔回滚。"""
+) -> tuple[str, int, str]:
+    """对调同题两页归属。任一核对条件不满足则抛 DomainError，整笔回滚。
+
+    返回 ``(题号, 新对调日志编号, 日志记录的对调时间)``。
+    """
     rows = conn.execute(
         "SELECT page_no, question_no, student_no FROM pages WHERE page_no IN (?, ?)",
         (page_a, page_b),
@@ -86,19 +92,291 @@ def swap_pages(
     conn.execute("UPDATE pages SET student_no = ? WHERE page_no = ?", (student_a, page_b))
     conn.execute("UPDATE pages SET student_no = ? WHERE page_no = ?", (student_b, page_a))
     now = utc_now_iso()
-    conn.execute(
+    swap_seq = db.next_event_seq(conn)
+    cur = conn.execute(
         """INSERT INTO swap_log
-           (question_no, page_a, page_b, student_a_before, student_b_before, swapped_at)
-           VALUES (?, ?, ?, ?, ?, ?)""",
-        (question_no, page_a, page_b, student_a, student_b, now),
+           (question_no, page_a, page_b, student_a_before, student_b_before, swapped_at, seq)
+           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+        (question_no, page_a, page_b, student_a, student_b, now, swap_seq),
     )
-    return question_no
+    return question_no, int(cur.lastrowid), now
 
 
 class DomainError(Exception):
     def __init__(self, status_code: int, message: str):
         self.status_code = status_code
         super().__init__(message)
+
+
+# ---------------------------------------------------------------- 交分归属核查
+
+
+def _page_swap_owners(sw: sqlite3.Row, page_no: str) -> tuple[str, str]:
+    """一条对调日志中指定页的（对调前归属考号, 对调后归属考号）。"""
+    if sw["page_a"] == page_no:
+        return sw["student_a_before"], sw["student_b_before"]
+    return sw["student_b_before"], sw["student_a_before"]
+
+
+def _fmt_log_ref(log_id: int | None) -> str:
+    """日志编号的中文展示：有编号返回 ``#7``，单侧缺失返回“无”。"""
+    return f"#{log_id}" if log_id is not None else "无"
+
+
+def _make_candidate(
+    position: int,
+    owner: str,
+    before: sqlite3.Row | None,
+    after: sqlite3.Row | None,
+) -> VerificationCandidate:
+    before_id = int(before["id"]) if before is not None else None
+    after_id = int(after["id"]) if after is not None else None
+    if before is None and after is not None:
+        desc = f"交分入账于本页对调日志 #{after_id} 之前"
+    elif before is not None and after is None:
+        desc = f"交分入账于本页对调日志 #{before_id} 之后"
+    elif before is not None and after is not None:
+        desc = f"交分入账于本页对调日志 #{before_id} 与 #{after_id} 之间"
+    else:
+        desc = "本页没有任何对调，交分即记在录入时的归属考号下"
+    return VerificationCandidate(
+        position=position,
+        student_no=owner,
+        before_swap_log_id=before_id,
+        after_swap_log_id=after_id,
+        description=desc,
+    )
+
+
+def _enumerate_second_gap_candidates(
+    page_no: str,
+    current_owner: str,
+    score_time: str,
+    swaps: List[sqlite3.Row],
+) -> tuple[List[VerificationCandidate], List[int]]:
+    """旧分（时间只记到秒）的可能位置枚举。
+
+    本页对调按 ``(秒级时间, 日志编号)`` 排成已知次序；与交分同一秒的对调
+    按日志编号排序构成一个簇，旧分可能在簇前、簇内任意两条之间或簇后入账，
+    每个间隙都是一个与证据一致的可能位置，逐一返回（同考号重复也分别列）。
+    """
+    timeline = sorted(swaps, key=lambda s: (s["swapped_at"], int(s["id"])))
+    n = len(timeline)
+    same_second_ids = [int(s["id"]) for s in timeline if s["swapped_at"] == score_time]
+    cluster = [i for i, s in enumerate(timeline) if s["swapped_at"] == score_time]
+    if cluster:
+        lo, hi = cluster[0], cluster[-1]
+        gaps = list(range(lo, hi + 2))  # g = 该位置前紧邻的对调条数
+    else:
+        gaps = [sum(1 for s in timeline if s["swapped_at"] < score_time)]
+
+    candidates: List[VerificationCandidate] = []
+    for g in gaps:
+        before = timeline[g - 1] if g >= 1 else None
+        after = timeline[g] if g < n else None
+        if g == 0:
+            # 交分在所有本页对调之前：归属取最早一条对调记录中该页的“对调前考号”
+            owner = _page_swap_owners(timeline[0], page_no)[0] if n else current_owner
+        else:
+            # 交分前最后一条对调的“对调后归属”就是该位置下的考号
+            owner = _page_swap_owners(timeline[g - 1], page_no)[1]
+        candidates.append(_make_candidate(g, owner, before, after))
+    return candidates, same_second_ids
+
+
+def _unique_seq_candidate(
+    page_no: str,
+    current_owner: str,
+    score: sqlite3.Row,
+    swaps: List[sqlite3.Row],
+) -> VerificationCandidate:
+    """新交分（带持久化全局序号）的唯一位置判定。
+
+    新对调同样带序号，直接按全局序号比较；极少数无序号旧对调按秒级时间兜底
+    （调用方已保证不存在同秒旧对调，否则走枚举）。
+    """
+    s_seq = int(score["entry_seq"])
+    score_time = score["submitted_at"]
+    new_swaps = [s for s in swaps if s["seq"] is not None]
+    old_swaps = [s for s in swaps if s["seq"] is None]
+
+    before_new = [s for s in new_swaps if int(s["seq"]) < s_seq]
+    after_new = [s for s in new_swaps if int(s["seq"]) > s_seq]
+    before_old = [s for s in old_swaps if s["swapped_at"] < score_time]
+    after_old = [s for s in old_swaps if s["swapped_at"] > score_time]
+
+    if before_new:
+        before_row = max(before_new, key=lambda s: int(s["seq"]))
+    elif before_old:
+        before_row = max(before_old, key=lambda s: (s["swapped_at"], int(s["id"])))
+    else:
+        before_row = None
+
+    if after_new:
+        after_row = min(after_new, key=lambda s: int(s["seq"]))
+    elif after_old:
+        after_row = min(after_old, key=lambda s: (s["swapped_at"], int(s["id"])))
+    else:
+        after_row = None
+
+    if before_row is not None:
+        owner = _page_swap_owners(before_row, page_no)[1]
+    elif after_row is not None:
+        owner = _page_swap_owners(after_row, page_no)[0]
+    else:
+        owner = current_owner
+
+    position = len(before_new) + len(before_old)
+    return _make_candidate(position, owner, before_row, after_row)
+
+
+def verify_page(page_no: str) -> VerificationOut:
+    """凭扫描页号核查交分入账时的考号归属与交分前后紧邻的本页对调日志编号。
+
+    整个核查在一个只读快照连接上读取同一份已提交数据；核查期间照常交分、
+    对调（WAL 读写并发），不影响本次核查，也不改变原统分按当前页归属计分。
+    """
+    conn = db.open_snapshot()
+    try:
+        page = conn.execute(
+            "SELECT page_no, question_no, student_no FROM pages WHERE page_no = ?",
+            (page_no,),
+        ).fetchone()
+        if page is None:
+            raise DomainError(404, f"扫描页号 {page_no} 未录入，无法核查交分归属")
+        score = conn.execute(
+            "SELECT score, submitted_at, entry_seq FROM scores WHERE page_no = ?",
+            (page_no,),
+        ).fetchone()
+        if score is None:
+            return VerificationOut(
+                page_no=page["page_no"],
+                question_no=page["question_no"],
+                status="pending_review",
+                status_label="待阅",
+                determined=False,
+                message=f"扫描页 {page_no} 尚未交分，按“待阅”处理",
+                current_student_no=page["student_no"],
+            )
+        swaps = conn.execute(
+            """SELECT id, question_no, page_a, page_b, student_a_before,
+                      student_b_before, swapped_at, seq
+               FROM swap_log WHERE page_a = ? OR page_b = ? ORDER BY id""",
+            (page_no, page_no),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    score_time = score["submitted_at"]
+    score_value = float(score["score"])
+
+    # 新交分：有序号，次序持久化在 SQLite 卷中，重启后仍唯一。
+    if score["entry_seq"] is not None:
+        legacy_same_second = [
+            s for s in swaps if s["seq"] is None and s["swapped_at"] == score_time
+        ]
+        if legacy_same_second:
+            # 混存旧秒级对调且同秒：精确序号无法覆盖旧对调的相对位置，保守枚举。
+            candidates, same_second_ids = _enumerate_second_gap_candidates(
+                page_no, page["student_no"], score_time, swaps
+            )
+            reason = (
+                f"新交分虽有事件序号，但本页存在 {len(legacy_same_second)} 条旧版"
+                f"秒级对调（日志编号 {[int(s['id']) for s in legacy_same_second]}）"
+                "与其同秒且无精确次序，列出全部可能位置"
+            )
+            return VerificationOut(
+                page_no=page["page_no"],
+                question_no=page["question_no"],
+                status="ambiguous",
+                status_label="同秒时序歧义",
+                determined=False,
+                message=reason,
+                current_student_no=page["student_no"],
+                score=score_value,
+                submitted_at=score_time,
+                score_entry_seq=int(score["entry_seq"]),
+                ordering="second_timestamp",
+                same_second_swap_log_ids=same_second_ids,
+                ambiguity_reason=reason,
+                candidates=candidates,
+            )
+        candidate = _unique_seq_candidate(page_no, page["student_no"], score, swaps)
+        message = (
+            f"扫描页 {page_no} 交分入账时归属考号 {candidate.student_no}；"
+            f"交分前紧邻本页对调日志 {_fmt_log_ref(candidate.before_swap_log_id)}，"
+            f"交分后紧邻本页对调日志 {_fmt_log_ref(candidate.after_swap_log_id)}；"
+            "按持久化全局事件序号定序，重启后结论不变"
+        )
+        return VerificationOut(
+            page_no=page["page_no"],
+            question_no=page["question_no"],
+            status="attributed",
+            status_label="归属唯一确定",
+            determined=True,
+            message=message,
+            current_student_no=page["student_no"],
+            score=score_value,
+            submitted_at=score_time,
+            score_entry_seq=int(score["entry_seq"]),
+            ordering="event_seq",
+            student_no=candidate.student_no,
+            before_swap_log_id=candidate.before_swap_log_id,
+            after_swap_log_id=candidate.after_swap_log_id,
+            candidates=[candidate],
+        )
+
+    # 旧分：时间只记到秒，按秒级时间 + 日志编号枚举可能位置。
+    candidates, same_second_ids = _enumerate_second_gap_candidates(
+        page_no, page["student_no"], score_time, swaps
+    )
+    if len(candidates) == 1:
+        c = candidates[0]
+        message = (
+            f"扫描页 {page_no} 为旧分（时间精确到秒），本页对调均不在同一秒，"
+            f"入账时归属考号 {c.student_no}；"
+            f"交分前紧邻对调日志 {_fmt_log_ref(c.before_swap_log_id)}，"
+            f"交分后紧邻对调日志 {_fmt_log_ref(c.after_swap_log_id)}"
+        )
+        return VerificationOut(
+            page_no=page["page_no"],
+            question_no=page["question_no"],
+            status="attributed",
+            status_label="归属唯一确定",
+            determined=True,
+            message=message,
+            current_student_no=page["student_no"],
+            score=score_value,
+            submitted_at=score_time,
+            ordering="second_timestamp",
+            student_no=c.student_no,
+            before_swap_log_id=c.before_swap_log_id,
+            after_swap_log_id=c.after_swap_log_id,
+            same_second_swap_log_ids=same_second_ids,
+            candidates=candidates,
+        )
+
+    reason = (
+        f"扫描页 {page_no} 为旧分，交分时间只记到秒（{score_time}）；本页有 "
+        f"{len(same_second_ids)} 条同秒对调，按日志编号排序为 "
+        f"#{', #'.join(map(str, same_second_ids))}。旧分可能在这些对调之前、"
+        "之间或之后入账，无法唯一确定归属，已列出每个可能位置及对应考号"
+    )
+    return VerificationOut(
+        page_no=page["page_no"],
+        question_no=page["question_no"],
+        status="ambiguous",
+        status_label="同秒时序歧义",
+        determined=False,
+        message=reason,
+        current_student_no=page["student_no"],
+        score=score_value,
+        submitted_at=score_time,
+        ordering="second_timestamp",
+        same_second_swap_log_ids=same_second_ids,
+        ambiguity_reason=reason,
+        candidates=candidates,
+    )
 
 
 # ---------------------------------------------------------------- 快照查询

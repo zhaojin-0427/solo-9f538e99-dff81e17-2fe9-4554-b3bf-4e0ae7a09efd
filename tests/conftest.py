@@ -4,8 +4,9 @@ import os
 import tempfile
 
 import pytest
+from fastapi.testclient import TestClient
 
-from app import db, services
+from app import db, main, services
 
 
 @pytest.fixture()
@@ -17,3 +18,10 @@ def temp_db(monkeypatch):
     # 每个测试用全新的会话注册表，避免会话互相干扰
     services.registry = services.SessionRegistry()
     yield path
+
+
+@pytest.fixture()
+def client(temp_db):
+    """对应用的 TestClient（进入上下文时触发 lifespan 建表/迁移）。"""
+    with TestClient(main.app) as c:
+        yield c

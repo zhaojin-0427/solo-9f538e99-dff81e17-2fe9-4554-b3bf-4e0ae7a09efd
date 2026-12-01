@@ -29,8 +29,12 @@ def db_path() -> str:
 
 
 def _connect(path: str | None = None) -> sqlite3.Connection:
+    db_file = path or db_path()
+    parent = os.path.dirname(db_file)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
     conn = sqlite3.connect(
-        path or db_path(),
+        db_file,
         timeout=5.0,
         detect_types=sqlite3.PARSE_DECLTYPES,
     )
@@ -65,19 +69,53 @@ CREATE TABLE IF NOT EXISTS swap_log (
     page_b      TEXT NOT NULL,
     student_a_before TEXT NOT NULL,
     student_b_before TEXT NOT NULL,
-    swapped_at  TEXT NOT NULL
+    swapped_at  TEXT NOT NULL,
+    seq         INTEGER                       -- 新对调的全局单调事件序号；旧日志为 NULL（仅秒级时间）
 );
+
+-- 全局单调事件序号：交分与对调在同一串行写事务内取号，
+-- 为“新分即使与对调同秒也能确定唯一入账位置”提供跨重启持久化的次序依据。
+CREATE TABLE IF NOT EXISTS event_seq (
+    id         INTEGER PRIMARY KEY CHECK (id = 1),
+    next_value INTEGER NOT NULL DEFAULT 0
+);
+INSERT OR IGNORE INTO event_seq (id, next_value) VALUES (1, 0);
 """
+
+# 旧库升级：早期版本的 scores / swap_log 没有序号列，幂等补列（旧行保持 NULL）。
+_MIGRATION_COLUMNS = {
+    "scores": [("entry_seq", "INTEGER")],
+    "swap_log": [("seq", "INTEGER")],
+}
 
 
 def init_db(path: str | None = None) -> None:
-    """创建库表（幂等）。"""
+    """创建库表（幂等），并把旧版 SQLite 卷迁移到最新结构。"""
     conn = _connect(path)
     try:
         conn.executescript(SCHEMA)
+        for table, columns in _MIGRATION_COLUMNS.items():
+            existing = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+            for name, decl in columns:
+                if name not in existing:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
         conn.commit()
     finally:
         conn.close()
+
+
+def next_event_seq(conn: sqlite3.Connection) -> int:
+    """在当前写事务内分配下一个全局事件序号（从 1 开始，单调、不重复）。
+
+    计数器与业务写入同事务：事务回滚则序号一并回滚；提交后序号持久化在
+    SQLite 卷中，服务重启不丢失，因此新交分与同秒对调的相对次序可长期核查。
+    """
+    conn.execute("UPDATE event_seq SET next_value = next_value + 1 WHERE id = 1")
+    row = conn.execute("SELECT next_value FROM event_seq WHERE id = 1").fetchone()
+    if row is None:  # 极端情况下计数器行缺失（正常 init_db 已播种）
+        conn.execute("INSERT INTO event_seq (id, next_value) VALUES (1, 1)")
+        return 1
+    return int(row[0])
 
 
 @contextmanager
